@@ -1,22 +1,72 @@
 // ==================== State Management ====================
 const STORAGE_KEY = 'notebook-chat-profile';
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+const DEFAULT_INK_COLOR = '#1a1a7a';
+
+function sanitizeColor(color, fallback = DEFAULT_INK_COLOR) {
+    if (typeof color === 'string' && HEX_COLOR_REGEX.test(color.trim())) {
+        return color.trim().toLowerCase();
+    }
+    return fallback;
+}
+
+/**
+ * Generates an RFC 9562 time-ordered UUIDv7 in the browser.
+ * Ensures collision-free, monotonically sortable IDs for cursor pagination & idempotent ACKs.
+ */
+function generateUUIDv7(now = Date.now()) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+
+    const timeBig = BigInt(now);
+    bytes[0] = Number((timeBig >> 40n) & 0xffn);
+    bytes[1] = Number((timeBig >> 32n) & 0xffn);
+    bytes[2] = Number((timeBig >> 24n) & 0xffn);
+    bytes[3] = Number((timeBig >> 16n) & 0xffn);
+    bytes[4] = Number((timeBig >> 8n) & 0xffn);
+    bytes[5] = Number(timeBig & 0xffn);
+
+    // Version 7
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    // Variant 10xx
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 let profile = {
     userId: crypto.randomUUID(),
     username: 'Murid Baru',
-    color: '#1a1a7a'
+    color: DEFAULT_INK_COLOR
 };
 
 let ws = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_DELAY = 3000;
+let reconnectTimer = null;
+const BASE_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 30000;
+
+// Zero-wakeup heartbeat state (paired with DO setWebSocketAutoResponse('ping', 'pong'))
+let heartbeatInterval = null;
+let pongTimeout = null;
+const HEARTBEAT_INTERVAL_MS = 25000;
+const PONG_TIMEOUT_MS = 8000;
 
 // Dynamic Room Support
 const urlParams = new URLSearchParams(window.location.search);
-const roomId = urlParams.get('room') || 'general';
+const rawRoom = urlParams.get('room') || 'general';
+const roomId = /^[a-zA-Z0-9_-]{1,64}$/.test(rawRoom) ? rawRoom : 'general';
 
-let typingUsers = new Set();
+// Authoritative online users roster (kept synced on online_users, join, leave, profile_updated)
+const onlineUsers = new Map();
+
+// Deduplication & Idempotent Outbox Queue
+const renderedMessageIds = new Set();
+const pendingOutbox = new Map(); // id -> { id, content, metadata, timestamp, ackTimer }
+const ACK_TIMEOUT_MS = 8000;
+
+let typingUsers = new Map(); // userId -> username
 let typingTimeout = null;
 let isTyping = false;
 let lastTypingBroadcast = 0;
@@ -24,21 +74,18 @@ const TYPING_THROTTLE_MS = 2000;
 
 // Unread & Notification State
 let unreadCount = 0;
-let isWindowFocused = true;
-let originalTitle = document.title;
+let isWindowFocused = document.hasFocus ? document.hasFocus() : true;
+const originalTitle = document.title;
 
 // ==================== Sound Notification ====================
-// Reuse single AudioContext for better performance
 let audioCtx = null;
 
-// Make available globally for other modules
 window.getAudioContext = function () {
     if (!audioCtx || audioCtx.state === 'closed') {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
-    // Resume if suspended (browser autoplay policy)
     if (audioCtx.state === 'suspended') {
-        audioCtx.resume();
+        audioCtx.resume().catch(() => {});
     }
     return audioCtx;
 };
@@ -59,7 +106,6 @@ function createBeepSound(frequency = 800, duration = 150, volume = 0.3) {
         oscillator.frequency.value = frequency;
         oscillator.type = 'sine';
         gainNode.gain.setValueAtTime(volume, ctx.currentTime);
-        // Fade out to prevent click noise
         gainNode.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + duration / 1000);
 
         oscillator.start(ctx.currentTime);
@@ -69,23 +115,13 @@ function createBeepSound(frequency = 800, duration = 150, volume = 0.3) {
     }
 }
 
+window.createBeepSound = createBeepSound;
+
 function playMessageSound() {
     if (!isWindowFocused) {
         createBeepSound(600, 100, 0.2);
         setTimeout(() => createBeepSound(800, 100, 0.2), 120);
     }
-}
-
-function playCallSound() {
-    // Ringtone pattern: beep-beep, pause, beep-beep
-    const playRing = () => {
-        createBeepSound(700, 200, 0.4);
-        setTimeout(() => createBeepSound(900, 200, 0.4), 250);
-    };
-
-    playRing();
-    setTimeout(playRing, 600);
-    setTimeout(playRing, 1200);
 }
 
 function playJoinSound() {
@@ -100,11 +136,7 @@ function playLeaveSound() {
 
 // ==================== Unread Indicator ====================
 function updateUnreadIndicator() {
-    if (unreadCount > 0) {
-        document.title = `(${unreadCount}) ${originalTitle}`;
-    } else {
-        document.title = originalTitle;
-    }
+    document.title = unreadCount > 0 ? `(${unreadCount}) ${originalTitle}` : originalTitle;
 }
 
 function incrementUnread() {
@@ -119,7 +151,6 @@ function clearUnread() {
     updateUnreadIndicator();
 }
 
-// Window focus handlers
 window.addEventListener('focus', () => {
     isWindowFocused = true;
     clearUnread();
@@ -152,12 +183,26 @@ function loadProfile() {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
         try {
-            profile = { ...profile, ...JSON.parse(saved) };
+            const parsed = JSON.parse(saved);
+            profile = {
+                userId:
+                    typeof parsed.userId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(parsed.userId)
+                        ? parsed.userId
+                        : profile.userId,
+                username:
+                    typeof parsed.username === 'string' && parsed.username.trim()
+                        ? parsed.username.trim().slice(0, 24)
+                        : profile.username,
+                color: sanitizeColor(parsed.color, DEFAULT_INK_COLOR)
+            };
         } catch (e) {
             console.error('Failed to load profile:', e);
         }
     }
+    saveProfile();
     updateColorSelection(profile.color);
+    // Allow composing immediately (offline outbox queues messages during brief reconnects)
+    sendBtn.disabled = false;
 }
 
 function saveProfile() {
@@ -165,40 +210,99 @@ function saveProfile() {
 }
 
 function updateColorSelection(color) {
-    colorPicker.value = color;
-    colorBlobs.forEach(blob => {
-        blob.classList.toggle('active', blob.dataset.color === color);
+    const safeColor = sanitizeColor(color);
+    colorPicker.value = safeColor;
+    colorBlobs.forEach((blob) => {
+        blob.classList.toggle('active', sanitizeColor(blob.dataset.color, '') === safeColor);
     });
 }
 
-// ==================== WebSocket Connection ====================
+// ==================== Zero-Wakeup Heartbeat ====================
+function startHeartbeat() {
+    stopHeartbeat();
+    heartbeatInterval = setInterval(() => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        try {
+            ws.send('ping');
+            clearTimeout(pongTimeout);
+            pongTimeout = setTimeout(() => {
+                console.warn('WebSocket pong timeout — recycling stale connection');
+                if (ws) {
+                    try {
+                        ws.close();
+                    } catch {}
+                }
+            }, PONG_TIMEOUT_MS);
+        } catch (e) {
+            console.warn('Heartbeat send failed:', e);
+        }
+    }, HEARTBEAT_INTERVAL_MS);
+}
+
+function stopHeartbeat() {
+    if (heartbeatInterval) {
+        clearInterval(heartbeatInterval);
+        heartbeatInterval = null;
+    }
+    if (pongTimeout) {
+        clearTimeout(pongTimeout);
+        pongTimeout = null;
+    }
+}
+
+// ==================== WebSocket Connection & Exponential Backoff ====================
+let hasLoadedInitialHistory = false;
+
 function connect() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+    }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
     updateStatus('connecting');
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?room=${roomId}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws?room=${encodeURIComponent(roomId)}&userId=${encodeURIComponent(profile.userId)}`;
 
-    ws = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
 
-    ws.onopen = () => {
-        console.log('Notebook connected');
+    socket.onopen = () => {
+        if (ws !== socket) return;
         updateStatus('connected');
         reconnectAttempts = 0;
         sendBtn.disabled = false;
 
-        // Send identification
-        ws.send(JSON.stringify({
-            type: 'identify',
-            userId: profile.userId,
-            username: profile.username,
-            color: profile.color
-        }));
+        socket.send(
+            JSON.stringify({
+                type: 'identify',
+                userId: profile.userId,
+                username: profile.username,
+                color: profile.color
+            })
+        );
 
-        // Load message history
-        loadHistory();
+        startHeartbeat();
+
+        // Sync message history (initial load or gap-reconciliation after reconnect)
+        loadHistory(false, hasLoadedInitialHistory);
+
+        // Flush any queued messages from idempotent outbox
+        flushOutbox();
     };
 
-    ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
+        if (event.data === 'pong') {
+            if (pongTimeout) {
+                clearTimeout(pongTimeout);
+                pongTimeout = null;
+            }
+            return;
+        }
+
         try {
             const data = JSON.parse(event.data);
             handleMessage(data);
@@ -207,32 +311,61 @@ function connect() {
         }
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+        if (ws !== socket) return;
+        stopHeartbeat();
+        ws = null;
         updateStatus('disconnected');
-        sendBtn.disabled = true;
-        attemptReconnect();
+        scheduleReconnect();
     };
 
-    ws.onerror = (error) => {
+    socket.onerror = (error) => {
         console.error('WebSocket error:', error);
-        updateStatus('error');
     };
 }
 
-function attemptReconnect() {
-    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-        reconnectAttempts++;
-        setTimeout(connect, RECONNECT_DELAY);
-    } else {
-        updateStatus('failed');
-    }
+function scheduleReconnect() {
+    if (reconnectTimer) return;
+    const expDelay = Math.min(
+        BASE_RECONNECT_DELAY_MS * Math.pow(2, reconnectAttempts),
+        MAX_RECONNECT_DELAY_MS
+    );
+    const jitter = Math.floor(Math.random() * 400);
+    const delay = expDelay + jitter;
+    reconnectAttempts++;
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+    }, delay);
 }
+
+// Instant recovery on network restore or tab wake-up
+window.addEventListener('online', () => {
+    reconnectAttempts = 0;
+    connect();
+});
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        reconnectAttempts = 0;
+        connect();
+    }
+});
+
+statusBadge.addEventListener('click', () => {
+    if (!ws || ws.readyState === WebSocket.CLOSED) {
+        reconnectAttempts = 0;
+        connect();
+    }
+});
 
 function updateStatus(status) {
     statusBadge.className = 'status-badge';
-    // Reset inline styles to avoid style bleeding between states
     statusBadge.style.color = '';
     statusBadge.style.borderColor = '';
+    statusBadge.style.cursor = 'default';
+    statusBadge.title = '';
 
     switch (status) {
         case 'connected':
@@ -245,162 +378,285 @@ function updateStatus(status) {
         case 'disconnected':
             statusBadge.style.color = '#888';
             statusBadge.style.borderColor = '#888';
-            statusBadge.textContent = 'Terputus';
+            statusBadge.style.cursor = 'pointer';
+            statusBadge.title = 'Klik untuk sambung ulang sekarang';
+            statusBadge.textContent = 'Terputus (Reconnect...)';
             break;
         case 'error':
             statusBadge.style.color = '#c92a2a';
             statusBadge.style.borderColor = '#c92a2a';
+            statusBadge.style.cursor = 'pointer';
             statusBadge.textContent = 'Error';
-            break;
-        case 'failed':
-            statusBadge.style.color = '#c92a2a';
-            statusBadge.style.borderColor = '#c92a2a';
-            statusBadge.textContent = 'Gagal Koneksi';
             break;
     }
 }
 
-// ==================== Message History ====================
-let oldestMessageTimestamp = null;
+// ==================== Message History (UUIDv7 Cursor Pagination) ====================
+let oldestMessageCursor = null;
 let isLoadingHistory = false;
 let hasMoreHistory = true;
 const HISTORY_PAGE_SIZE = 30;
 
-async function loadHistory(loadOlder = false) {
+async function loadHistory(loadOlder = false, reconcileOnly = false) {
     if (isLoadingHistory || (!hasMoreHistory && loadOlder)) return;
     isLoadingHistory = true;
 
+    let loadingIndicator = null;
     try {
-        // Build query URL
-        let url = `/api/messages?room=${roomId}&limit=${HISTORY_PAGE_SIZE}`;
-        if (loadOlder && oldestMessageTimestamp) {
-            url += `&before=${oldestMessageTimestamp}`;
+        let url = `/api/messages?room=${encodeURIComponent(roomId)}&limit=${HISTORY_PAGE_SIZE}`;
+        if (loadOlder && oldestMessageCursor) {
+            url += `&before=${encodeURIComponent(oldestMessageCursor)}`;
         }
 
-        // Clear initial placeholder if exists (only on first load)
-        if (!loadOlder && messagesContainer.querySelector('.system-message')) {
+        if (!loadOlder && !reconcileOnly && messagesContainer.querySelector('.system-message')) {
             messagesContainer.innerHTML = '';
         }
 
-        // Show loading indicator when loading older messages
-        let loadingIndicator = null;
         if (loadOlder) {
             loadingIndicator = document.createElement('div');
             loadingIndicator.className = 'loading-history';
             loadingIndicator.textContent = 'Memuat pesan lama...';
-            loadingIndicator.style.cssText = 'text-align:center;padding:0.5rem;color:#888;font-style:italic;';
+            loadingIndicator.style.cssText =
+                'text-align:center;padding:0.5rem;color:#888;font-style:italic;';
             messagesContainer.prepend(loadingIndicator);
         }
 
-        const response = await fetch(url);
+        const response = await fetch(url, { cache: 'no-store' });
         const data = await response.json();
 
-        // Remove loading indicator
-        if (loadingIndicator) loadingIndicator.remove();
+        if (loadingIndicator) {
+            loadingIndicator.remove();
+            loadingIndicator = null;
+        }
 
-        if (data.messages && data.messages.length > 0) {
-            // Track if we have more history
-            if (data.messages.length < HISTORY_PAGE_SIZE) {
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+            if (!reconcileOnly && data.messages.length < HISTORY_PAGE_SIZE) {
                 hasMoreHistory = false;
             }
 
-            // Get scroll position before adding messages
             const prevScrollHeight = messagesContainer.scrollHeight;
 
-            if (!loadOlder) {
-                messagesContainer.innerHTML = ''; // Clear on first load
-            }
-
-            // Render messages
-            const fragment = document.createDocumentFragment();
-            data.messages.forEach((msg, index) => {
-                const msgEl = createMessageElement({
-                    type: 'message',
-                    userId: msg.user_id,
-                    username: msg.username,
-                    color: msg.color,
-                    content: msg.content,
-                    timestamp: new Date(msg.created_at).getTime(),
-                    metadata: msg.metadata
+            if (!loadOlder && !reconcileOnly) {
+                // Keep any optimistic pending outbox bubbles while loading initial history
+                const pendingEls = Array.from(
+                    messagesContainer.querySelectorAll('.message-row[data-status="sending"]')
+                );
+                messagesContainer.innerHTML = '';
+                renderedMessageIds.clear();
+                pendingEls.forEach((el) => {
+                    if (el.dataset.msgId) renderedMessageIds.add(el.dataset.msgId);
                 });
 
-                if (loadOlder) {
-                    fragment.appendChild(msgEl);
-                } else {
+                data.messages.forEach((msg, index) => {
+                    const msgId = msg.id || `${msg.user_id}-${msg.timestamp || msg.created_at}`;
+                    if (renderedMessageIds.has(msgId)) return;
+                    renderedMessageIds.add(msgId);
+
+                    const ts =
+                        typeof msg.timestamp === 'number'
+                            ? msg.timestamp
+                            : new Date(msg.created_at).getTime();
+
+                    const msgEl = createMessageElement({
+                        id: msgId,
+                        type: 'message',
+                        userId: msg.user_id,
+                        username: msg.username,
+                        color: msg.color,
+                        content: msg.content,
+                        timestamp: ts,
+                        metadata: msg.metadata,
+                        deliveryStatus: msg.user_id === profile.userId ? 'delivered' : undefined
+                    });
                     messagesContainer.appendChild(msgEl);
-                }
 
-                // Track oldest message
-                if (index === 0 || new Date(msg.created_at).getTime() < oldestMessageTimestamp) {
-                    oldestMessageTimestamp = new Date(msg.created_at).getTime();
-                }
-            });
+                    if (index === 0 || (msg.id && (!oldestMessageCursor || msg.id < oldestMessageCursor))) {
+                        oldestMessageCursor = msg.id || String(ts);
+                    }
+                });
 
-            if (loadOlder) {
-                // Prepend older messages
-                messagesContainer.prepend(fragment);
-                // Maintain scroll position
-                messagesContainer.scrollTop = messagesContainer.scrollHeight - prevScrollHeight;
-            } else {
+                pendingEls.forEach((el) => messagesContainer.appendChild(el));
+                hasLoadedInitialHistory = true;
                 scrollToBottom();
+            } else if (reconcileOnly) {
+                // Reconnect reconciliation: append only messages missed while offline
+                let appendedAny = false;
+                data.messages.forEach((msg) => {
+                    const msgId = msg.id || `${msg.user_id}-${msg.timestamp || msg.created_at}`;
+                    if (renderedMessageIds.has(msgId)) {
+                        // If it was an optimistic message that made it to SQLite, mark delivered!
+                        markMessageDelivered(msgId);
+                        return;
+                    }
+                    renderedMessageIds.add(msgId);
+                    const ts =
+                        typeof msg.timestamp === 'number'
+                            ? msg.timestamp
+                            : new Date(msg.created_at).getTime();
+
+                    const placeholder = messagesContainer.querySelector('.system-message');
+                    if (placeholder) placeholder.remove();
+
+                    renderMessage(
+                        {
+                            id: msgId,
+                            type: 'message',
+                            userId: msg.user_id,
+                            username: msg.username,
+                            color: msg.color,
+                            content: msg.content,
+                            timestamp: ts,
+                            metadata: msg.metadata,
+                            deliveryStatus: msg.user_id === profile.userId ? 'delivered' : undefined
+                        },
+                        true
+                    );
+                    appendedAny = true;
+                });
+                if (appendedAny) scrollToBottom();
+            } else {
+                // Prepending older history page
+                const fragment = document.createDocumentFragment();
+                data.messages.forEach((msg, index) => {
+                    const msgId = msg.id || `${msg.user_id}-${msg.timestamp || msg.created_at}`;
+                    if (!renderedMessageIds.has(msgId)) {
+                        renderedMessageIds.add(msgId);
+                        const ts =
+                            typeof msg.timestamp === 'number'
+                                ? msg.timestamp
+                                : new Date(msg.created_at).getTime();
+                        const msgEl = createMessageElement({
+                            id: msgId,
+                            type: 'message',
+                            userId: msg.user_id,
+                            username: msg.username,
+                            color: msg.color,
+                            content: msg.content,
+                            timestamp: ts,
+                            metadata: msg.metadata,
+                            deliveryStatus: msg.user_id === profile.userId ? 'delivered' : undefined
+                        });
+                        fragment.appendChild(msgEl);
+                    }
+                    if (index === 0 || (msg.id && (!oldestMessageCursor || msg.id < oldestMessageCursor))) {
+                        oldestMessageCursor = msg.id || String(msg.timestamp);
+                    }
+                });
+
+                messagesContainer.prepend(fragment);
+                messagesContainer.scrollTop = messagesContainer.scrollHeight - prevScrollHeight;
             }
-        } else if (!loadOlder) {
-            renderSystemMessage('Halaman masih kosong...');
-        } else {
+        } else if (!loadOlder && !reconcileOnly) {
+            hasMoreHistory = false;
+            hasLoadedInitialHistory = true;
+            if (messagesContainer.children.length === 0) {
+                renderEmptyPlaceholder();
+            }
+        } else if (loadOlder) {
             hasMoreHistory = false;
         }
     } catch (e) {
         console.error('Failed to load history:', e);
+        if (loadingIndicator) loadingIndicator.remove();
     } finally {
         isLoadingHistory = false;
     }
 }
 
-// Lazy load older messages on scroll to top
+function renderEmptyPlaceholder() {
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'system-message';
+    emptyEl.style.cssText = 'text-align: center; color: #888; margin-top: 2rem;';
+    const em = document.createElement('em');
+    em.textContent = '(Halaman masih kosong... ayo tulis sesuatu!)';
+    emptyEl.appendChild(em);
+    messagesContainer.appendChild(emptyEl);
+}
+
 messagesContainer.addEventListener('scroll', () => {
     if (messagesContainer.scrollTop <= 50 && hasMoreHistory && !isLoadingHistory) {
-        loadHistory(true);
+        loadHistory(true, false);
     }
 });
 
-// Helper function to create message element without appending
+// ==================== XSS-Safe DOM Builders ====================
 function createMessageElement(data) {
     const isOwn = data.userId === profile.userId;
-    const time = new Date(data.timestamp).toLocaleTimeString('id-ID', {
+    const time = new Date(data.timestamp || Date.now()).toLocaleTimeString('id-ID', {
         hour: '2-digit',
         minute: '2-digit'
     });
-    const initial = data.username.charAt(0).toUpperCase();
-    const inkColor = data.color || (isOwn ? profile.color : '#333');
+    const safeUsername = (typeof data.username === 'string' && data.username.trim()) || 'Anonymous';
+    const initial = safeUsername.charAt(0).toUpperCase();
+    const inkColor = sanitizeColor(data.color, isOwn ? profile.color : '#333333');
 
     const messageEl = document.createElement('div');
     messageEl.className = `message-row ${isOwn ? 'own' : ''}`;
-
-    messageEl.innerHTML = `
-        <div class="avatar-doodle" style="background-color: ${inkColor}">${initial}</div>
-        <div class="message-bubble ${data.metadata?.action === 'join_call' ? 'call-invite' : ''} ${data.metadata?.action === 'join_audio_call' ? 'audio-call-invite' : ''}" 
-             style="${(data.metadata?.action === 'join_call' || data.metadata?.action === 'join_audio_call') ? 'cursor: pointer;' : ''}">
-            ${!isOwn ? `<span class="sender-name" style="color:${inkColor}">${escapeHtml(data.username)}</span>` : ''}
-            <div class="message-text" style="color: ${inkColor}">
-                ${escapeHtml(data.content)}
-                <span class="timestamp">${time}</span>
-            </div>
-        </div>
-    `;
-
-    // Add click handlers for call invites
-    if (data.metadata?.action === 'join_call' && !isOwn) {
-        messageEl.querySelector('.message-bubble').addEventListener('click', () => {
-            if (window.VideoCall) {
-                window.VideoCall.joinVideoCall(data.userId, data.username);
-            }
-        });
+    if (data.id) {
+        messageEl.dataset.msgId = data.id;
+    }
+    if (data.deliveryStatus) {
+        messageEl.dataset.status = data.deliveryStatus;
     }
 
-    if (data.metadata?.action === 'join_audio_call' && !isOwn) {
-        messageEl.querySelector('.message-bubble').addEventListener('click', () => {
+    // Avatar Doodle (DOM properties only — immune to style attribute XSS)
+    const avatarEl = document.createElement('div');
+    avatarEl.className = 'avatar-doodle';
+    avatarEl.style.backgroundColor = inkColor;
+    avatarEl.textContent = initial;
+
+    // Message Bubble
+    const bubbleEl = document.createElement('div');
+    bubbleEl.className = 'message-bubble';
+    const action = data.metadata && data.metadata.action;
+    if (action === 'join_call') {
+        bubbleEl.classList.add('call-invite');
+        bubbleEl.style.cursor = 'pointer';
+    } else if (action === 'join_audio_call') {
+        bubbleEl.classList.add('audio-call-invite');
+        bubbleEl.style.cursor = 'pointer';
+    }
+
+    if (!isOwn) {
+        const senderEl = document.createElement('span');
+        senderEl.className = 'sender-name';
+        senderEl.style.color = inkColor;
+        senderEl.textContent = safeUsername;
+        bubbleEl.appendChild(senderEl);
+    }
+
+    const textEl = document.createElement('div');
+    textEl.className = 'message-text';
+    textEl.style.color = inkColor;
+    textEl.appendChild(document.createTextNode(String(data.content || '')));
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'timestamp';
+    timeEl.textContent = time;
+    textEl.appendChild(timeEl);
+
+    if (isOwn) {
+        const statusEl = document.createElement('span');
+        statusEl.className = 'msg-status';
+        applyStatusBadge(statusEl, data.deliveryStatus || 'delivered', data.id);
+        textEl.appendChild(statusEl);
+    }
+
+    bubbleEl.appendChild(textEl);
+    messageEl.appendChild(avatarEl);
+    messageEl.appendChild(bubbleEl);
+
+    // Call invite click handlers
+    if (action === 'join_call' && !isOwn) {
+        bubbleEl.addEventListener('click', () => {
+            if (window.VideoCall) {
+                window.VideoCall.joinVideoCall(data.userId, safeUsername);
+            }
+        });
+    } else if (action === 'join_audio_call' && !isOwn) {
+        bubbleEl.addEventListener('click', () => {
             if (window.AudioCall) {
-                window.AudioCall.joinAudioCall(data.userId, data.username);
+                window.AudioCall.joinAudioCall(data.userId, safeUsername);
             }
         });
     }
@@ -408,95 +664,310 @@ function createMessageElement(data) {
     return messageEl;
 }
 
-// ==================== Message Handling ====================
+function applyStatusBadge(statusEl, status, msgId) {
+    statusEl.className = `msg-status ${status}`;
+    statusEl.onclick = null;
+
+    if (status === 'sending') {
+        statusEl.textContent = '⏳';
+        statusEl.title = 'Mengirim...';
+    } else if (status === 'failed') {
+        statusEl.textContent = '↻ Gagal (klik ulang)';
+        statusEl.title = 'Klik untuk kirim ulang';
+        if (msgId) {
+            statusEl.onclick = (e) => {
+                e.stopPropagation();
+                retryOutboxMessage(msgId);
+            };
+        }
+    } else {
+        statusEl.textContent = '✓';
+        statusEl.title = 'Terkirim';
+    }
+}
+
+function updateMessageDeliveryUI(msgId, status, errorHint) {
+    if (!msgId) return;
+    const row = messagesContainer.querySelector(`.message-row[data-msg-id="${CSS.escape(msgId)}"]`);
+    if (!row) return;
+    row.dataset.status = status;
+    const statusEl = row.querySelector('.msg-status');
+    if (statusEl) {
+        applyStatusBadge(statusEl, status, msgId);
+        if (errorHint) statusEl.title = errorHint;
+    }
+}
+
+function markMessageDelivered(msgId) {
+    const entry = pendingOutbox.get(msgId);
+    if (entry) {
+        if (entry.ackTimer) clearTimeout(entry.ackTimer);
+        pendingOutbox.delete(msgId);
+    }
+    updateMessageDeliveryUI(msgId, 'delivered');
+}
+
+// ==================== Idempotent Outbox & Sending ====================
+function enqueueAndSend(content, metadata) {
+    const msgId = generateUUIDv7();
+    const now = Date.now();
+
+    const placeholder = messagesContainer.querySelector('.system-message');
+    if (placeholder) placeholder.remove();
+
+    renderedMessageIds.add(msgId);
+    renderMessage({
+        id: msgId,
+        type: 'message',
+        userId: profile.userId,
+        username: profile.username,
+        color: profile.color,
+        content,
+        metadata,
+        timestamp: now,
+        deliveryStatus: 'sending'
+    });
+
+    const entry = { id: msgId, content, metadata, timestamp: now, ackTimer: null };
+    pendingOutbox.set(msgId, entry);
+    transmitOutboxEntry(entry);
+}
+
+function transmitOutboxEntry(entry) {
+    if (entry.ackTimer) clearTimeout(entry.ackTimer);
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        updateMessageDeliveryUI(entry.id, 'sending');
+        ws.send(
+            JSON.stringify({
+                type: 'message',
+                id: entry.id,
+                content: entry.content,
+                metadata: entry.metadata
+            })
+        );
+
+        entry.ackTimer = setTimeout(() => {
+            if (pendingOutbox.has(entry.id)) {
+                updateMessageDeliveryUI(
+                    entry.id,
+                    'failed',
+                    'Belum ada konfirmasi server — klik untuk coba lagi'
+                );
+            }
+        }, ACK_TIMEOUT_MS);
+    } else {
+        // Offline / reconnecting: keep queued; flushOutbox() will send automatically on open
+        entry.ackTimer = setTimeout(() => {
+            if (pendingOutbox.has(entry.id) && (!ws || ws.readyState !== WebSocket.OPEN)) {
+                updateMessageDeliveryUI(
+                    entry.id,
+                    'failed',
+                    'Koneksi terputus — otomatis dikirim saat online atau klik ulang'
+                );
+            }
+        }, ACK_TIMEOUT_MS);
+    }
+}
+
+function retryOutboxMessage(msgId) {
+    const entry = pendingOutbox.get(msgId);
+    if (!entry) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+        connect();
+    }
+    transmitOutboxEntry(entry);
+}
+
+function flushOutbox() {
+    for (const entry of pendingOutbox.values()) {
+        transmitOutboxEntry(entry);
+    }
+}
+
+// ==================== Incoming WebSocket Message Handler ====================
 function handleMessage(data) {
-    // Remove placeholder if it exists and we get a real message
     const placeholder = messagesContainer.querySelector('.system-message');
     if (placeholder && data.type === 'message') {
         placeholder.remove();
     }
 
     switch (data.type) {
-        case 'message':
+        case 'message': {
+            if (data.id && renderedMessageIds.has(data.id)) {
+                return;
+            }
+            if (data.id) {
+                renderedMessageIds.add(data.id);
+            }
             renderMessage(data);
-            // Play sound and update unread for messages from others
             if (data.userId !== profile.userId) {
                 playMessageSound();
                 incrementUnread();
             }
             break;
-        case 'typing':
-            if (data.userId !== profile.userId) {
-                typingUsers.add(data.username);
+        }
+
+        case 'ack': {
+            if (data.id) {
+                markMessageDelivered(data.id);
+            }
+            break;
+        }
+
+        case 'error': {
+            if (data.id) {
+                const entry = pendingOutbox.get(data.id);
+                if (entry && entry.ackTimer) clearTimeout(entry.ackTimer);
+                // If rate-limited or rejected, keep entry retryable on click
+                updateMessageDeliveryUI(data.id, 'failed', data.content || 'Gagal mengirim pesan');
+            }
+            if (data.content) {
+                renderSystemMessage(`⚠️ ${data.content}`);
+            }
+            break;
+        }
+
+        case 'typing': {
+            if (data.userId && data.userId !== profile.userId) {
+                typingUsers.set(data.userId, data.username || 'Seseorang');
                 updateTypingIndicator();
             }
             break;
-        case 'stop_typing':
-            if (data.userId !== profile.userId) {
-                typingUsers.delete(data.username);
+        }
+
+        case 'stop_typing': {
+            if (data.userId && data.userId !== profile.userId) {
+                typingUsers.delete(data.userId);
                 updateTypingIndicator();
             }
             break;
-        case 'join':
+        }
+
+        case 'join': {
+            if (data.userId) {
+                onlineUsers.set(data.userId, {
+                    userId: data.userId,
+                    username: data.username || 'Anonymous',
+                    color: sanitizeColor(data.color)
+                });
+                renderOnlineList();
+            }
             if (data.userId !== profile.userId) {
                 renderSystemMessage(`👋 ${data.username} bergabung ke chat`);
                 playJoinSound();
             }
             break;
-        case 'leave':
+        }
+
+        case 'leave': {
+            if (data.userId) {
+                onlineUsers.delete(data.userId);
+                typingUsers.delete(data.userId);
+                updateTypingIndicator();
+                renderOnlineList();
+            }
             if (data.userId !== profile.userId) {
                 renderSystemMessage(`👋 ${data.username} meninggalkan chat`);
                 playLeaveSound();
             }
             break;
-        case 'online_users':
-            updateOnlineList(data.users);
+        }
+
+        case 'profile_updated': {
+            if (data.userId) {
+                onlineUsers.set(data.userId, {
+                    userId: data.userId,
+                    username: data.username || 'Anonymous',
+                    color: sanitizeColor(data.color)
+                });
+                if (typingUsers.has(data.userId)) {
+                    typingUsers.set(data.userId, data.username || 'Anonymous');
+                    updateTypingIndicator();
+                }
+                renderOnlineList();
+            }
+            if (data.content) {
+                renderSystemMessage(`✏️ ${data.content}`);
+            }
             break;
-        case 'clear':
+        }
+
+        case 'online_users': {
+            onlineUsers.clear();
+            if (Array.isArray(data.users)) {
+                data.users.forEach((u) => {
+                    if (u && u.userId) {
+                        onlineUsers.set(u.userId, {
+                            userId: u.userId,
+                            username: u.username || 'Anonymous',
+                            color: sanitizeColor(u.color)
+                        });
+                    }
+                });
+            }
+            renderOnlineList();
+            break;
+        }
+
+        case 'clear': {
             messagesContainer.innerHTML = '';
-            renderSystemMessage('Halaman telah dihapus bersih oleh seseorang');
+            renderedMessageIds.clear();
+            oldestMessageCursor = null;
+            hasMoreHistory = false;
+            renderSystemMessage('Halaman telah dihapus bersih');
             break;
-        case 'signal':
-            // Parse signal to determine type
+        }
+
+        case 'signal': {
             try {
-                const signalContent = JSON.parse(data.content);
-                if (signalContent.type && signalContent.type.startsWith('audio-')) {
-                    // Delegasi ke AudioCall module
+                const signalContent =
+                    typeof data.content === 'string' ? JSON.parse(data.content) : data.content;
+
+                if (
+                    signalContent &&
+                    ((signalContent.type && signalContent.type.startsWith('audio-')) ||
+                        signalContent.channel === 'audio' ||
+                        (signalContent.type === 'screen-share-status' &&
+                            signalContent.mode === 'audio'))
+                ) {
                     if (window.AudioCall) {
                         window.AudioCall.handleAudioSignal(data);
                     }
-                } else if (signalContent.type === 'screen-share-status' && signalContent.mode === 'audio') {
-                    // Screen share status for audio call
-                    if (window.AudioCall) {
-                        window.AudioCall.handleAudioSignal(data);
-                    }
-                } else {
-                    // Delegasi ke VideoCall module
-                    if (window.VideoCall) {
-                        window.VideoCall.handleVideoSignal(data);
-                    }
+                } else if (window.VideoCall) {
+                    window.VideoCall.handleVideoSignal(data);
                 }
             } catch (e) {
-                // Fallback ke VideoCall jika parsing error
                 if (window.VideoCall) {
                     window.VideoCall.handleVideoSignal(data);
                 }
             }
             break;
+        }
     }
 }
 
-function updateOnlineList(users) {
+function renderOnlineList() {
+    const users = Array.from(onlineUsers.values());
     onlineCountText.textContent = `${users.length} Online`;
     onlineUserList.innerHTML = '';
 
-    users.forEach(user => {
+    users.forEach((user) => {
+        const safeColor = sanitizeColor(user.color, '#15803d');
         const userEl = document.createElement('div');
         userEl.className = 'online-user-item';
-        userEl.innerHTML = `
-            <div class="online-dot" style="background: ${user.color || '#15803d'}"></div>
-            <span class="online-user-name" style="color: ${user.color || 'inherit'}">${escapeHtml(user.username)} ${user.userId === profile.userId ? '(Kamu)' : ''}</span>
-        `;
+
+        const dotEl = document.createElement('div');
+        dotEl.className = 'online-dot';
+        dotEl.style.backgroundColor = safeColor;
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'online-user-name';
+        nameEl.style.color = safeColor;
+        nameEl.textContent = `${user.username}${user.userId === profile.userId ? ' (Kamu)' : ''}`;
+
+        userEl.appendChild(dotEl);
+        userEl.appendChild(nameEl);
         onlineUserList.appendChild(userEl);
     });
 }
@@ -517,8 +988,6 @@ onlineListPopover.addEventListener('click', (e) => {
 
 function renderMessage(data, shouldScroll = true) {
     const messageEl = createMessageElement(data);
-
-    // Insert before typing indicator if exists
     const typingInd = document.getElementById('typingIndicator');
     if (typingInd) {
         messagesContainer.insertBefore(messageEl, typingInd);
@@ -535,9 +1004,11 @@ function renderSystemMessage(content) {
     messageEl.style.color = '#888';
     messageEl.style.margin = '1rem 0';
     messageEl.style.fontStyle = 'italic';
-    messageEl.innerHTML = `<span>${escapeHtml(content)}</span>`;
 
-    // Insert before typing indicator if exists
+    const span = document.createElement('span');
+    span.textContent = content;
+    messageEl.appendChild(span);
+
     const typingInd = document.getElementById('typingIndicator');
     if (typingInd) {
         messagesContainer.insertBefore(messageEl, typingInd);
@@ -560,10 +1031,11 @@ function updateTypingIndicator() {
             ind.style.padding = '0.5rem 0';
             messagesContainer.appendChild(ind);
         }
-        const users = Array.from(typingUsers);
-        ind.textContent = users.length > 1
-            ? `${users[0]} dan ${users.length - 1} lainnya sedang menulis...`
-            : `${users[0]} sedang menulis...`;
+        const users = Array.from(typingUsers.values());
+        ind.textContent =
+            users.length > 1
+                ? `${users[0]} dan ${users.length - 1} lainnya sedang menulis...`
+                : `${users[0]} sedang menulis...`;
         scrollToBottom();
     } else if (ind) {
         ind.remove();
@@ -572,26 +1044,15 @@ function updateTypingIndicator() {
 
 function sendMessage() {
     const content = messageInput.value.trim();
-    if (!content || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!content) return;
 
-    ws.send(JSON.stringify({
-        type: 'message',
-        content: content
-    }));
-
-    // Optimistic UI update
-    renderMessage({
-        type: 'message',
-        userId: profile.userId,
-        username: profile.username,
-        color: profile.color,
-        content: content,
-        timestamp: Date.now()
-    });
+    enqueueAndSend(content);
 
     if (isTyping) {
         isTyping = false;
-        ws.send(JSON.stringify({ type: 'stop_typing' }));
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'stop_typing' }));
+        }
     }
     messageInput.value = '';
 }
@@ -616,8 +1077,8 @@ function escapeHtml(text) {
 // ==================== Event Listeners ====================
 sendBtn.addEventListener('click', sendMessage);
 
-messageInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
+messageInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         sendMessage();
     }
@@ -626,8 +1087,12 @@ messageInput.addEventListener('keypress', (e) => {
 messageInput.addEventListener('input', () => {
     const now = Date.now();
 
-    // Throttle: hanya kirim typing indicator max 1x per 2 detik
-    if (!isTyping && ws && ws.readyState === WebSocket.OPEN && (now - lastTypingBroadcast) > TYPING_THROTTLE_MS) {
+    if (
+        !isTyping &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        now - lastTypingBroadcast > TYPING_THROTTLE_MS
+    ) {
         isTyping = true;
         lastTypingBroadcast = now;
         ws.send(JSON.stringify({ type: 'typing' }));
@@ -648,33 +1113,42 @@ settingsBtn.addEventListener('click', () => {
     settingsModal.classList.add('active');
 });
 
-[cancelBtn, settingsModal].forEach(el => {
+[cancelBtn, settingsModal].forEach((el) => {
     el.addEventListener('click', (e) => {
         if (e.target === el) settingsModal.classList.remove('active');
     });
 });
 
-colorBlobs.forEach(blob => {
+colorBlobs.forEach((blob) => {
     blob.addEventListener('click', () => {
-        const color = blob.dataset.color;
-        updateColorSelection(color);
+        updateColorSelection(blob.dataset.color);
     });
 });
 
 saveBtn.addEventListener('click', () => {
-    const newUsername = usernameInput.value.trim() || 'Murid';
-    const newColor = colorPicker.value;
+    const newUsername = usernameInput.value.trim().slice(0, 24) || 'Murid';
+    const newColor = sanitizeColor(colorPicker.value);
 
     profile.username = newUsername;
     profile.color = newColor;
     saveProfile();
 
+    // Update local online roster immediately
+    onlineUsers.set(profile.userId, {
+        userId: profile.userId,
+        username: profile.username,
+        color: profile.color
+    });
+    renderOnlineList();
+
     if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-            type: 'update_profile',
-            username: profile.username,
-            color: profile.color
-        }));
+        ws.send(
+            JSON.stringify({
+                type: 'update_profile',
+                username: profile.username,
+                color: profile.color
+            })
+        );
     }
 
     settingsModal.classList.remove('active');
@@ -683,7 +1157,16 @@ saveBtn.addEventListener('click', () => {
 clearBtn.addEventListener('click', async () => {
     if (confirm('Robek halaman ini (hapus semua chat)?')) {
         try {
-            await fetch(`/api/messages?room=${roomId}`, { method: 'DELETE' });
+            const res = await fetch(`/api/messages?room=${encodeURIComponent(roomId)}`, {
+                method: 'DELETE',
+                headers: {
+                    'X-Confirm-Clear': 'true'
+                }
+            });
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                renderSystemMessage(`⚠️ Gagal menghapus halaman: ${errData.error || res.status}`);
+            }
         } catch (e) {
             console.error('Failed to clear:', e);
         }
@@ -697,22 +1180,10 @@ window.Chat = {
     renderSystemMessage,
     escapeHtml,
     sendVideoCallInvite: () => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
-                type: 'message',
-                content: '📞 [KLIK DI SINI] ',
-                metadata: { action: 'join_call' }
-            }));
-        }
+        enqueueAndSend('📞 [KLIK DI SINI UNTUK VIDEO CALL]', { action: 'join_call' });
     },
     sendAudioCallInvite: () => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
-                type: 'message',
-                content: '📞 [KLIK UNTUK TELEPON] ',
-                metadata: { action: 'join_audio_call' }
-            }));
-        }
+        enqueueAndSend('📞 [KLIK UNTUK TELEPON SUARA]', { action: 'join_audio_call' });
     }
 };
 

@@ -43,15 +43,13 @@ async function startScreenShare(mode = 'video') {
                 await sender.replaceTrack(videoTrack);
             }
         } else {
-            // For audio call, add video track and renegotiate
+            // For audio call, adding tracks triggers onnegotiationneeded automatically
+            // via W3C Perfect Negotiation (no manual glare-prone createOffer needed).
             screenShareSenders = [];
             screenStream.getTracks().forEach(track => {
                 const sender = peerConnection.addTrack(track, screenStream);
                 screenShareSenders.push(sender);
             });
-            
-            // Renegotiate the connection to send the new track
-            await renegotiateAudioCall(peerConnection);
         }
 
         // Show screen share modal
@@ -79,30 +77,6 @@ async function startScreenShare(mode = 'video') {
             alert('Gagal berbagi layar. Coba lagi!');
         }
         return false;
-    }
-}
-
-// Renegotiate audio call connection to send new tracks
-async function renegotiateAudioCall(peerConnection) {
-    try {
-        const offer = await peerConnection.createOffer();
-        await peerConnection.setLocalDescription(offer);
-        
-        // Send the new offer to remote peer
-        const remoteUserId = window.AudioCall && window.AudioCall.getRemoteUserId ? window.AudioCall.getRemoteUserId() : null;
-        if (remoteUserId && window.Chat) {
-            const ws = window.Chat.getWebSocket();
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
-                    type: 'signal',
-                    to: remoteUserId,
-                    content: JSON.stringify({ type: 'audio-offer', sdp: offer.sdp })
-                }));
-                console.log('📤 Sent renegotiation offer for screen share');
-            }
-        }
-    } catch (e) {
-        console.error('Renegotiation failed:', e);
     }
 }
 
@@ -148,9 +122,7 @@ async function stopScreenShare() {
             }
         });
         screenShareSenders = [];
-        
-        // Renegotiate to inform remote that tracks are removed
-        await renegotiateAudioCall(peerConnection);
+        // Removing tracks triggers onnegotiationneeded automatically via Perfect Negotiation
     }
 
     // Notify remote peer that screen share stopped

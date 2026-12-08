@@ -1,31 +1,18 @@
-// ==================== WebRTC Video Call Module ====================
-// File ini berisi semua logic untuk video call menggunakan WebRTC
+// ==================== WebRTC Video Call Module (Perfect Negotiation) ====================
 console.log('📹 VideoCall module loading...');
 
-// ==================== Video Call State ====================
 let localStream = null;
-let peerConnection = null;
+let peerSession = null; // Managed by WebRTCCore.createPerfectPeer
 let remoteUserId = null;
-let iceCandidatesQueue = [];
-const MAX_ICE_QUEUE_SIZE = 50;
+let preAcceptCandidates = []; // Buffers Trickle ICE arriving while incoming call modal is ringing
 let isAudioEnabled = true;
 let isVideoEnabled = true;
 let isRemoteVideoFullscreen = false;
-
-// Incoming call state
 let pendingCallResolve = null;
 
-// ==================== WebRTC Configuration ====================
-const rtcConfig = {
-    iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' }
-    ],
-    iceCandidatePoolSize: 10
-};
+const videoRingtone = window.WebRTCCore
+    ? window.WebRTCCore.createRingtoneController(700, 900)
+    : { start() {}, stop() {} };
 
 // ==================== DOM Elements ====================
 const incomingCallModal = document.getElementById('incomingCallModal');
@@ -33,26 +20,30 @@ const callerNameEl = document.getElementById('callerName');
 const acceptCallBtn = document.getElementById('acceptCallBtn');
 const rejectCallBtn = document.getElementById('rejectCallBtn');
 
-// ==================== Video Call Functions ====================
+// ==================== Video Call Lifecycle ====================
+
+async function ensureLocalVideoStream() {
+    if (!localStream) {
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        const localVideoEl = document.getElementById('localVideo');
+        if (localVideoEl) {
+            localVideoEl.srcObject = localStream;
+        }
+    }
+    return localStream;
+}
 
 async function startVideoCall() {
     try {
-        if (!localStream) {
-            localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-            document.getElementById('localVideo').srcObject = localStream;
-        }
+        await ensureLocalVideoStream();
 
-        // Reset state ke enabled
         isAudioEnabled = true;
         isVideoEnabled = true;
         resetVideoControls();
 
         document.getElementById('videoCallContainer').classList.add('active');
-
-        // Kirim pesan ajakan ke chat (menggunakan global Chat object)
         window.Chat.sendVideoCallInvite();
-
-        window.Chat.renderSystemMessage('Menunggu orang lain bergabung...');
+        window.Chat.renderSystemMessage('Menunggu teman bergabung ke video call...');
     } catch (e) {
         console.error('Mic/Kamera ditolak:', e);
         alert('Gagal akses kamera/mic. Pastikan kamu mengizinkannya di browser ya!');
@@ -60,278 +51,224 @@ async function startVideoCall() {
 }
 
 async function joinVideoCall(targetUserId, username) {
-    remoteUserId = targetUserId;
-    if (!localStream) {
-        try {
-            localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-            document.getElementById('localVideo').srcObject = localStream;
-        } catch (e) {
-            alert('Izinkan kamera dulu ya!');
-            return;
-        }
+    if (peerSession && remoteUserId === targetUserId) return;
+    if (peerSession) {
+        endCall(true);
     }
 
-    // Reset state ke enabled
+    try {
+        await ensureLocalVideoStream();
+    } catch (e) {
+        alert('Izinkan kamera & mikrofon dulu ya!');
+        return;
+    }
+
+    remoteUserId = targetUserId;
     isAudioEnabled = true;
     isVideoEnabled = true;
     resetVideoControls();
 
     document.getElementById('videoCallContainer').classList.add('active');
     document.getElementById('remoteLabel').textContent = username || 'Teman';
-    createPeerConnection(targetUserId);
 
-    const offer = await peerConnection.createOffer();
-    await peerConnection.setLocalDescription(offer);
-    console.log('📞 Created and set local offer');
-
-    sendSignal(targetUserId, { type: 'offer', sdp: offer.sdp });
+    await initVideoPeerSession(targetUserId, null, []);
 }
 
-function createPeerConnection(targetUserId) {
-    if (peerConnection) return;
+async function initVideoPeerSession(targetUserId, initialRemoteOffer, queuedCands) {
+    if (peerSession) {
+        peerSession.close();
+        peerSession = null;
+    }
     remoteUserId = targetUserId;
+    const myProfile = window.Chat.getProfile();
 
-    peerConnection = new RTCPeerConnection(rtcConfig);
+    peerSession = await window.WebRTCCore.createPerfectPeer({
+        channel: 'video',
+        localUserId: myProfile.userId,
+        remoteUserId: targetUserId,
+        localStream,
+        initialRemoteOffer,
+        preQueuedCandidates: queuedCands,
+        sendSignal,
+        onTrack: (event) => {
+            const remoteVid = document.getElementById('remoteVideo');
+            const stream = event.streams[0] || new MediaStream([event.track]);
 
-    localStream.getTracks().forEach(track => {
-        console.log('➕ Adding local track:', track.kind, track.label);
-        peerConnection.addTrack(track, localStream);
+            if (stream && remoteVid) {
+                remoteVid.srcObject = stream;
+                if (isRemoteVideoFullscreen) {
+                    const fsVid = document.getElementById('remoteVideoFullscreen');
+                    if (fsVid) fsVid.srcObject = stream;
+                }
+                remoteVid.play().catch(() => {});
+            }
+        },
+        onIceStateChange: (state) => {
+            if (state === 'connected' || state === 'completed') {
+                window.Chat.renderSystemMessage('Video call terhubung!');
+            } else if (state === 'disconnected') {
+                window.Chat.renderSystemMessage('Jaringan video call tidak stabil, menyambung ulang...');
+            } else if (state === 'failed') {
+                window.Chat.renderSystemMessage('Mencoba memulihkan koneksi video call (ICE Restart)...');
+            }
+        }
     });
-
-    peerConnection.ontrack = (event) => {
-        console.log('🎥 Menerima stream dari teman!', event.streams);
-        const remoteVid = document.getElementById('remoteVideo');
-        const stream = event.streams[0];
-
-        if (stream && remoteVid) {
-            console.log('🎥 Stream tracks:', stream.getTracks().map(t => t.kind));
-            remoteVid.srcObject = stream;
-
-            // Pastikan video di-play
-            setTimeout(() => {
-                remoteVid.play().then(() => {
-                    console.log('✅ Remote video playing');
-                }).catch(e => {
-                    console.error('❌ Auto-play failed:', e);
-                    remoteVid.play();
-                });
-            }, 100);
-        }
-    };
-
-    peerConnection.onicecandidate = (event) => {
-        if (event.candidate) {
-            sendSignal(targetUserId, { type: 'candidate', candidate: event.candidate });
-        }
-    };
-
-    peerConnection.oniceconnectionstatechange = () => {
-        console.log('🔌 ICE Connection State:', peerConnection.iceConnectionState);
-        if (peerConnection.iceConnectionState === 'connected' || peerConnection.iceConnectionState === 'completed') {
-            window.Chat.renderSystemMessage('Terhubung dengan teman!');
-        } else if (peerConnection.iceConnectionState === 'disconnected') {
-            window.Chat.renderSystemMessage('Koneksi terputus...');
-        } else if (peerConnection.iceConnectionState === 'failed') {
-            window.Chat.renderSystemMessage('Koneksi gagal. Coba lagi.');
-        }
-    };
-
-    peerConnection.onconnectionstatechange = () => {
-        console.log('📡 Connection State:', peerConnection.connectionState);
-    };
 }
 
 function sendSignal(to, content) {
     const ws = window.Chat.getWebSocket();
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-        console.error('❌ Cannot send signal: WebSocket not open');
-        return;
-    }
-    console.log('📤 Sending signal to', to, ':', content.type);
-    ws.send(JSON.stringify({
-        type: 'signal',
-        to: to,
-        content: JSON.stringify(content)
-    }));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+        JSON.stringify({
+            type: 'signal',
+            to,
+            content: JSON.stringify(content)
+        })
+    );
 }
 
 // ==================== Incoming Call Modal ====================
-
-let ringtoneInterval = null;
-
-function playRingtone() {
-    const playRing = () => {
-        if (typeof createBeepSound === 'undefined') {
-            // Fallback if createBeepSound not available
-            const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-            const oscillator = audioCtx.createOscillator();
-            const gainNode = audioCtx.createGain();
-            oscillator.connect(gainNode);
-            gainNode.connect(audioCtx.destination);
-            oscillator.frequency.value = 700;
-            oscillator.type = 'sine';
-            gainNode.gain.value = 0.3;
-            oscillator.start();
-            oscillator.stop(audioCtx.currentTime + 0.15);
-            
-            setTimeout(() => {
-                const osc2 = audioCtx.createOscillator();
-                const gain2 = audioCtx.createGain();
-                osc2.connect(gain2);
-                gain2.connect(audioCtx.destination);
-                osc2.frequency.value = 900;
-                osc2.type = 'sine';
-                gain2.gain.value = 0.3;
-                osc2.start();
-                osc2.stop(audioCtx.currentTime + 0.15);
-            }, 180);
-        }
-    };
-    
-    playRing();
-    ringtoneInterval = setInterval(playRing, 1500);
-}
-
-function stopRingtone() {
-    if (ringtoneInterval) {
-        clearInterval(ringtoneInterval);
-        ringtoneInterval = null;
-    }
-}
 
 function showIncomingCallModal(callerName) {
     return new Promise((resolve) => {
         callerNameEl.textContent = callerName;
         incomingCallModal.style.display = 'flex';
         pendingCallResolve = resolve;
-        playRingtone();
-        console.log('📞 Incoming call modal displayed for', callerName);
+        videoRingtone.start();
     });
 }
 
 function hideIncomingCallModal() {
     incomingCallModal.style.display = 'none';
     pendingCallResolve = null;
-    stopRingtone();
+    videoRingtone.stop();
 }
 
-// ==================== Signal Handler ====================
+// ==================== Perfect Negotiation Signal Handler ====================
+
+function extractSdpDescription(signal) {
+    if (signal.description && signal.description.type) {
+        return signal.description;
+    }
+    if (signal.type === 'offer' || signal.type === 'answer') {
+        return { type: signal.type, sdp: signal.sdp };
+    }
+    return null;
+}
 
 async function handleVideoSignal(data) {
-    const signal = JSON.parse(data.content);
+    let signal;
+    try {
+        signal = typeof data.content === 'string' ? JSON.parse(data.content) : data.content;
+    } catch {
+        return;
+    }
+    if (!signal) return;
+
     const from = data.userId;
-    console.log('📥 Received signal from', data.username, ':', signal.type);
+    const desc = extractSdpDescription(signal);
 
-    if (signal.type === 'offer') {
-        console.log('🔔 Showing incoming call modal for', data.username);
+    if (desc) {
+        // Active session with this peer -> delegate directly to W3C Perfect Negotiation
+        if (peerSession && remoteUserId === from) {
+            await peerSession.handleDescription(desc);
+            return;
+        }
 
-        const accepted = await showIncomingCallModal(data.username);
-        console.log('✅ User decision:', accepted ? 'ACCEPTED' : 'REJECTED');
+        // Initial incoming offer -> prompt user unless already waiting with camera open for them
+        if (desc.type === 'offer') {
+            preAcceptCandidates = [];
+            const accepted = await showIncomingCallModal(data.username || 'Teman');
 
-        if (accepted) {
-            console.log('📞 Accepting video call from', data.username);
-
-            if (!localStream) {
-                try {
-                    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-                    document.getElementById('localVideo').srcObject = localStream;
-                } catch (e) {
-                    console.error('Gagal akses media:', e);
-                    alert('Gagal akses kamera/mic. Pastikan sudah diizinkan!');
-                    sendSignal(from, { type: 'reject' });
-                    return;
-                }
+            if (!accepted) {
+                preAcceptCandidates = [];
+                sendSignal(from, { channel: 'video', type: 'reject' });
+                return;
             }
 
-            // Reset state dan UI
+            try {
+                await ensureLocalVideoStream();
+            } catch (e) {
+                alert('Gagal akses kamera/mic. Pastikan sudah diizinkan!');
+                sendSignal(from, { channel: 'video', type: 'reject' });
+                return;
+            }
+
             isAudioEnabled = true;
             isVideoEnabled = true;
             resetVideoControls();
 
             document.getElementById('videoCallContainer').classList.add('active');
-            document.getElementById('remoteLabel').textContent = data.username;
+            document.getElementById('remoteLabel').textContent = data.username || 'Teman';
 
             const remoteVideoBox = document.getElementById('remoteVideoBox');
-            if (remoteVideoBox) {
-                remoteVideoBox.classList.remove('video-off');
-            }
+            if (remoteVideoBox) remoteVideoBox.classList.remove('video-off');
 
-            createPeerConnection(from);
-            await peerConnection.setRemoteDescription(new RTCSessionDescription(signal));
-            console.log('✅ Remote description set (offer)');
+            const buffered = [...preAcceptCandidates];
+            preAcceptCandidates = [];
+            await initVideoPeerSession(from, desc, buffered);
+        }
+        return;
+    }
 
-            // Process queued ICE candidates
-            while (iceCandidatesQueue.length > 0) {
-                const cand = iceCandidatesQueue.shift();
-                try {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(cand));
-                    console.log('✅ Queued ICE candidate added');
-                } catch (e) {
-                    console.error('❌ Error adding queued ICE candidate:', e);
-                }
-            }
-
-            const answer = await peerConnection.createAnswer();
-            await peerConnection.setLocalDescription(answer);
-            console.log('📞 Created and sending answer');
-            sendSignal(from, { type: 'answer', sdp: answer.sdp });
-        } else {
-            console.log('❌ User explicitly rejected call from', data.username);
-            sendSignal(from, { type: 'reject' });
+    if (signal.type === 'candidate') {
+        if (peerSession && remoteUserId === from) {
+            await peerSession.handleCandidate(signal.candidate);
+        } else if (preAcceptCandidates.length < 64 && signal.candidate) {
+            preAcceptCandidates.push(signal.candidate);
         }
     } else if (signal.type === 'reject') {
-        console.log('❌ Call rejected by', data.username);
-        alert(`${data.username} menolak video call`);
-        endCall();
-    } else if (signal.type === 'answer') {
-        if (peerConnection) {
-            await peerConnection.setRemoteDescription(new RTCSessionDescription(signal));
-            console.log('✅ Remote description set (answer)');
-
-            while (iceCandidatesQueue.length > 0) {
-                const cand = iceCandidatesQueue.shift();
-                try {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(cand));
-                    console.log('✅ Queued ICE candidate added');
-                } catch (e) {
-                    console.error('❌ Error adding queued ICE candidate:', e);
-                }
-            }
-        }
-    } else if (signal.type === 'candidate') {
-        if (signal.candidate) {
-            if (peerConnection && peerConnection.remoteDescription) {
-                try {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
-                    console.log('✅ ICE candidate added directly');
-                } catch (e) {
-                    console.error('❌ Error adding ICE candidate:', e);
-                }
-            } else {
-                console.log('⏳ Queue ICE candidate (no remote desc yet)');
-                if (iceCandidatesQueue.length < MAX_ICE_QUEUE_SIZE) {
-                    iceCandidatesQueue.push(signal.candidate);
-                } else {
-                    console.warn('⚠️ ICE queue full, dropping old candidate');
-                    iceCandidatesQueue.shift();
-                    iceCandidatesQueue.push(signal.candidate);
-                }
-            }
-        }
+        window.Chat.renderSystemMessage(`${data.username || 'Teman'} menolak video call`);
+        endCall(false);
     } else if (signal.type === 'screen-share-status') {
-        // Handle screen share signal from remote
         if (window.ScreenShare && window.ScreenShare.handleScreenShareSignal) {
             window.ScreenShare.handleScreenShareSignal(signal);
         }
     } else if (signal.type === 'video-end') {
-        // Remote peer ended the call
-        console.log('📞 Remote peer ended video call');
-        window.Chat.renderSystemMessage(`${data.username} mengakhiri panggilan`);
-        endCall(false); // false = don't send end signal back
+        hideIncomingCallModal();
+        window.Chat.renderSystemMessage(`${data.username || 'Teman'} mengakhiri panggilan`);
+        endCall(false);
     }
 }
 
 // ==================== Video Controls ====================
+
+const MIC_ON_SVG = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+        <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+        <line x1="12" y1="19" x2="12" y2="23"></line>
+        <line x1="8" y1="23" x2="16" y2="23"></line>
+    </svg>
+    <span>Mic</span>
+`;
+
+const MIC_OFF_SVG = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <line x1="1" y1="1" x2="23" y2="23"></line>
+        <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path>
+        <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path>
+        <line x1="12" y1="19" x2="12" y2="23"></line>
+        <line x1="8" y1="23" x2="16" y2="23"></line>
+    </svg>
+    <span>Muted</span>
+`;
+
+const CAM_ON_SVG = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polygon points="23 7 16 12 23 17 23 7"></polygon>
+        <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+    </svg>
+    <span>Kamera</span>
+`;
+
+const CAM_OFF_SVG = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <line x1="1" y1="1" x2="23" y2="23"></line>
+        <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"></path>
+    </svg>
+    <span>Kamera Off</span>
+`;
 
 function resetVideoControls() {
     const audioBtn = document.getElementById('toggleAudioBtn');
@@ -340,125 +277,73 @@ function resetVideoControls() {
 
     if (audioBtn) {
         audioBtn.classList.remove('muted');
-        audioBtn.innerHTML = `
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
-                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                <line x1="12" y1="19" x2="12" y2="23"></line>
-                <line x1="8" y1="23" x2="16" y2="23"></line>
-            </svg>
-            <span>Mic</span>
-        `;
+        audioBtn.innerHTML = MIC_ON_SVG;
     }
-
     if (videoBtn) {
         videoBtn.classList.remove('muted');
-        localVideoBox.classList.remove('video-off');
-        videoBtn.innerHTML = `
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-            </svg>
-            <span>Kamera</span>
-        `;
+        if (localVideoBox) localVideoBox.classList.remove('video-off');
+        videoBtn.innerHTML = CAM_ON_SVG;
     }
 }
 
 function toggleAudio() {
     if (!localStream) return;
-
     const audioTrack = localStream.getAudioTracks()[0];
-    if (audioTrack) {
-        isAudioEnabled = !isAudioEnabled;
-        audioTrack.enabled = isAudioEnabled;
+    if (!audioTrack) return;
 
-        const btn = document.getElementById('toggleAudioBtn');
-        if (isAudioEnabled) {
-            btn.classList.remove('muted');
-            btn.innerHTML = `
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                    <line x1="12" y1="19" x2="12" y2="23"></line>
-                    <line x1="8" y1="23" x2="16" y2="23"></line>
-                </svg>
-                <span>Mic</span>
-            `;
-        } else {
-            btn.classList.add('muted');
-            btn.innerHTML = `
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="1" y1="1" x2="23" y2="23"></line>
-                    <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path>
-                    <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path>
-                    <line x1="12" y1="19" x2="12" y2="23"></line>
-                    <line x1="8" y1="23" x2="16" y2="23"></line>
-                </svg>
-                <span>Muted</span>
-            `;
-        }
+    isAudioEnabled = !isAudioEnabled;
+    audioTrack.enabled = isAudioEnabled;
+
+    const btn = document.getElementById('toggleAudioBtn');
+    if (btn) {
+        btn.classList.toggle('muted', !isAudioEnabled);
+        btn.innerHTML = isAudioEnabled ? MIC_ON_SVG : MIC_OFF_SVG;
     }
 }
 
 function toggleVideo() {
     if (!localStream) return;
-
     const videoTrack = localStream.getVideoTracks()[0];
-    if (videoTrack) {
-        isVideoEnabled = !isVideoEnabled;
-        videoTrack.enabled = isVideoEnabled;
+    if (!videoTrack) return;
 
-        const btn = document.getElementById('toggleVideoBtn');
-        const localVideoBox = document.getElementById('localVideoBox');
+    isVideoEnabled = !isVideoEnabled;
+    videoTrack.enabled = isVideoEnabled;
 
-        if (isVideoEnabled) {
-            btn.classList.remove('muted');
-            localVideoBox.classList.remove('video-off');
-            btn.innerHTML = `
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                    <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-                </svg>
-                <span>Kamera</span>
-            `;
-        } else {
-            btn.classList.add('muted');
-            localVideoBox.classList.add('video-off');
-            btn.innerHTML = `
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="1" y1="1" x2="23" y2="23"></line>
-                    <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"></path>
-                </svg>
-                <span>Kamera Off</span>
-            `;
-        }
+    const btn = document.getElementById('toggleVideoBtn');
+    const localVideoBox = document.getElementById('localVideoBox');
+
+    if (btn) {
+        btn.classList.toggle('muted', !isVideoEnabled);
+        btn.innerHTML = isVideoEnabled ? CAM_ON_SVG : CAM_OFF_SVG;
+    }
+    if (localVideoBox) {
+        localVideoBox.classList.toggle('video-off', !isVideoEnabled);
     }
 }
 
 function endCall(sendSignalToRemote = true) {
-    // Stop screen share first if active
     if (window.ScreenShare && window.ScreenShare.getIsScreenSharing()) {
         window.ScreenShare.stopScreenShare();
     }
-    
-    // Close remote video fullscreen if open
+
     hideRemoteVideoFullscreen();
-    
-    // Send end signal to remote peer
+    hideIncomingCallModal();
+
     if (sendSignalToRemote && remoteUserId) {
-        sendSignal(remoteUserId, { type: 'video-end' });
+        sendSignal(remoteUserId, { channel: 'video', type: 'video-end' });
     }
 
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
+    if (peerSession) {
+        peerSession.close();
+        peerSession = null;
     }
     if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
+        localStream.getTracks().forEach((track) => track.stop());
         localStream = null;
     }
+
     remoteUserId = null;
-    iceCandidatesQueue = [];
+    preAcceptCandidates = [];
     isAudioEnabled = true;
     isVideoEnabled = true;
 
@@ -472,7 +357,7 @@ function endCall(sendSignalToRemote = true) {
 // ==================== Getters for ScreenShare module ====================
 
 function getPeerConnection() {
-    return peerConnection;
+    return peerSession ? peerSession.pc : null;
 }
 
 function getLocalStream() {
@@ -489,35 +374,23 @@ function getIsVideoEnabled() {
 
 // ==================== Event Listeners ====================
 
-// Safely attach event listeners
 const videoBtnEl = document.getElementById('videoBtn');
 const hangupBtnEl = document.getElementById('hangupBtn');
 const toggleAudioBtnEl = document.getElementById('toggleAudioBtn');
 const toggleVideoBtnEl = document.getElementById('toggleVideoBtn');
 const shareScreenBtnEl = document.getElementById('shareScreenBtn');
 
-console.log('📹 VideoCall elements:', { 
-    videoBtn: !!videoBtnEl, 
-    hangupBtn: !!hangupBtnEl,
-    toggleAudioBtn: !!toggleAudioBtnEl,
-    toggleVideoBtn: !!toggleVideoBtnEl,
-    shareScreenBtn: !!shareScreenBtnEl
-});
-
-if (videoBtnEl) {
-    videoBtnEl.addEventListener('click', startVideoCall);
-    console.log('✅ videoBtn listener attached');
-} else {
-    console.error('❌ videoBtn NOT FOUND!');
-}
-if (hangupBtnEl) hangupBtnEl.addEventListener('click', endCall);
+if (videoBtnEl) videoBtnEl.addEventListener('click', startVideoCall);
+if (hangupBtnEl) hangupBtnEl.addEventListener('click', () => endCall(true));
 if (toggleAudioBtnEl) toggleAudioBtnEl.addEventListener('click', toggleAudio);
 if (toggleVideoBtnEl) toggleVideoBtnEl.addEventListener('click', toggleVideo);
-if (shareScreenBtnEl) shareScreenBtnEl.addEventListener('click', () => {
-    if (window.ScreenShare) {
-        window.ScreenShare.toggleScreenShare('video');
-    }
-});
+if (shareScreenBtnEl) {
+    shareScreenBtnEl.addEventListener('click', () => {
+        if (window.ScreenShare) {
+            window.ScreenShare.toggleScreenShare('video');
+        }
+    });
+}
 
 // ==================== Remote Video Fullscreen ====================
 
@@ -531,24 +404,34 @@ const rvfHangupBtnEl = document.getElementById('rvfHangupBtn');
 
 if (remoteFullscreenBtnEl) remoteFullscreenBtnEl.addEventListener('click', showRemoteVideoFullscreen);
 if (rvfMinimizeBtnEl) rvfMinimizeBtnEl.addEventListener('click', hideRemoteVideoFullscreen);
-if (rvfToggleFullscreenBtnEl) rvfToggleFullscreenBtnEl.addEventListener('click', toggleRemoteVideoModalFullscreen);
-if (rvfToggleAudioBtnEl) rvfToggleAudioBtnEl.addEventListener('click', () => {
-    toggleAudio();
-    updateRemoteVideoFullscreenControls();
-});
-if (rvfToggleVideoBtnEl) rvfToggleVideoBtnEl.addEventListener('click', () => {
-    toggleVideo();
-    updateRemoteVideoFullscreenControls();
-});
-if (rvfShareScreenBtnEl) rvfShareScreenBtnEl.addEventListener('click', () => {
-    if (window.ScreenShare) {
-        window.ScreenShare.toggleScreenShare('video');
-    }
-});
-if (rvfHangupBtnEl) rvfHangupBtnEl.addEventListener('click', () => {
-    hideRemoteVideoFullscreen();
-    endCall();
-});
+if (rvfToggleFullscreenBtnEl) {
+    rvfToggleFullscreenBtnEl.addEventListener('click', toggleRemoteVideoModalFullscreen);
+}
+if (rvfToggleAudioBtnEl) {
+    rvfToggleAudioBtnEl.addEventListener('click', () => {
+        toggleAudio();
+        updateRemoteVideoFullscreenControls();
+    });
+}
+if (rvfToggleVideoBtnEl) {
+    rvfToggleVideoBtnEl.addEventListener('click', () => {
+        toggleVideo();
+        updateRemoteVideoFullscreenControls();
+    });
+}
+if (rvfShareScreenBtnEl) {
+    rvfShareScreenBtnEl.addEventListener('click', () => {
+        if (window.ScreenShare) {
+            window.ScreenShare.toggleScreenShare('video');
+        }
+    });
+}
+if (rvfHangupBtnEl) {
+    rvfHangupBtnEl.addEventListener('click', () => {
+        hideRemoteVideoFullscreen();
+        endCall(true);
+    });
+}
 
 function showRemoteVideoFullscreen() {
     const modal = document.getElementById('remoteVideoFullscreenModal');
@@ -557,78 +440,66 @@ function showRemoteVideoFullscreen() {
     const localVideoFS = document.getElementById('rvfLocalVideo');
     const remoteLabelFS = document.getElementById('remoteVideoFullscreenLabel');
     const remoteLabel = document.getElementById('remoteLabel');
-    
-    // Share the same stream with fullscreen video
+
     if (remoteVideo.srcObject) {
         remoteVideoFS.srcObject = remoteVideo.srcObject;
     }
     if (localStream) {
         localVideoFS.srcObject = localStream;
     }
-    
+
     remoteLabelFS.textContent = remoteLabel.textContent + ' - Video Call';
-    
+
     modal.classList.add('active');
     modal.classList.remove('minimized');
     isRemoteVideoFullscreen = true;
-    
+
     updateRemoteVideoFullscreenControls();
 }
 
 function hideRemoteVideoFullscreen() {
     const modal = document.getElementById('remoteVideoFullscreenModal');
-    modal.classList.remove('active', 'fullscreen', 'minimized');
+    if (modal) {
+        modal.classList.remove('active', 'fullscreen', 'minimized');
+    }
     isRemoteVideoFullscreen = false;
 }
 
 function toggleRemoteVideoModalFullscreen() {
     const modal = document.getElementById('remoteVideoFullscreenModal');
-    modal.classList.toggle('fullscreen');
-    modal.classList.remove('minimized');
+    if (modal) {
+        modal.classList.toggle('fullscreen');
+        modal.classList.remove('minimized');
+    }
 }
 
 function updateRemoteVideoFullscreenControls() {
     const audioBtn = document.getElementById('rvfToggleAudioBtn');
     const videoBtn = document.getElementById('rvfToggleVideoBtn');
-    
-    if (audioBtn) {
-        if (isAudioEnabled) {
-            audioBtn.classList.remove('muted');
-        } else {
-            audioBtn.classList.add('muted');
-        }
-    }
-    
-    if (videoBtn) {
-        if (isVideoEnabled) {
-            videoBtn.classList.remove('muted');
-        } else {
-            videoBtn.classList.add('muted');
-        }
-    }
+
+    if (audioBtn) audioBtn.classList.toggle('muted', !isAudioEnabled);
+    if (videoBtn) videoBtn.classList.toggle('muted', !isVideoEnabled);
 }
 
 if (acceptCallBtn) {
     acceptCallBtn.addEventListener('click', () => {
-        console.log('✅ User clicked ACCEPT');
         if (pendingCallResolve) {
-            pendingCallResolve(true);
+            const resolve = pendingCallResolve;
             hideIncomingCallModal();
+            resolve(true);
         }
     });
 }
 
 if (rejectCallBtn) {
     rejectCallBtn.addEventListener('click', () => {
-        console.log('❌ User clicked REJECT');
         if (pendingCallResolve) {
-            pendingCallResolve(false);
+            const resolve = pendingCallResolve;
             hideIncomingCallModal();
+            resolve(false);
         }
     });
 }
-
-// ==================== Export untuk digunakan oleh Chat & ScreenShare ====================
 
 window.VideoCall = {
     handleVideoSignal,
